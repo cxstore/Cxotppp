@@ -4,13 +4,11 @@ import { createServer } from "node:http";
 import { webhookCallback } from "grammy";
 import { createTelegramBot } from "./bot.js";
 
-// Environment variables
 const token = process.env.BOT_TOKEN;
 const publicUrl = process.env.RENDER_EXTERNAL_URL;
 const port = Number(process.env.PORT ?? 10000);
 const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET;
 
-// Validate configuration
 if (!token) {
   throw new Error("Missing BOT_TOKEN environment variable.");
 }
@@ -27,7 +25,6 @@ if (!Number.isInteger(port) || port <= 0) {
   throw new Error("Invalid PORT environment variable.");
 }
 
-// Initialize Telegram bot
 const bot = createTelegramBot(token);
 const webhookPath = "/telegram-webhook";
 const handleUpdate = webhookCallback(bot, "http");
@@ -35,17 +32,15 @@ const handleUpdate = webhookCallback(bot, "http");
 const baseUrl = publicUrl.replace(/\/+$/, "");
 const webhookUrl = `${baseUrl}${webhookPath}`;
 
-// HTTP server
 const server = createServer(async (req, res) => {
   const pathname = new URL(
     req.url ?? "/",
     `http://${req.headers.host ?? "localhost"}`
   ).pathname.replace(/\/+$/, "") || "/";
 
-  // Health check
   if (
     req.method === "GET" &&
-    (pathname === "/health" || pathname === "/")
+    (pathname === "/" || pathname === "/health")
   ) {
     res.writeHead(200, {
       "content-type": "application/json"
@@ -60,12 +55,14 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  // Telegram webhook
   if (req.method === "POST" && pathname === webhookPath) {
     const receivedSecret =
       req.headers["x-telegram-bot-api-secret-token"];
 
-    if (receivedSecret !== webhookSecret) {
+    if (
+      typeof receivedSecret !== "string" ||
+      receivedSecret !== webhookSecret
+    ) {
       res.writeHead(401, {
         "content-type": "text/plain"
       });
@@ -76,7 +73,10 @@ const server = createServer(async (req, res) => {
     try {
       await handleUpdate(req, res);
     } catch (error) {
-      console.error("Telegram webhook error:", error);
+      console.error(
+        "Telegram webhook error:",
+        error instanceof Error ? error.message : "Unknown error"
+      );
 
       if (!res.headersSent) {
         res.writeHead(500);
@@ -87,7 +87,6 @@ const server = createServer(async (req, res) => {
     return;
   }
 
-  // Unknown routes
   res.writeHead(404, {
     "content-type": "application/json"
   });
@@ -98,7 +97,6 @@ const server = createServer(async (req, res) => {
   }));
 });
 
-// Start server and register webhook
 server.listen(port, "0.0.0.0", async () => {
   console.log(`CX OTP HUB server listening on port ${port}`);
 
@@ -108,13 +106,14 @@ server.listen(port, "0.0.0.0", async () => {
     });
 
     console.log("Telegram webhook registered successfully.");
-    console.log(`Webhook URL: ${webhookUrl}`);
   } catch (error) {
-    console.error("Failed to register Telegram webhook:", error);
+    console.error(
+      "Failed to register Telegram webhook:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
   }
 });
 
-// Graceful shutdown
 async function shutdown() {
   console.log("Shutting down CX OTP HUB...");
 
