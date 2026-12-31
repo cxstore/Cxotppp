@@ -6,10 +6,15 @@ const API_URL = (
   "https://cxotp-hub.base44.app/api/public-routes/v1"
 ).replace(/\/+$/, "");
 
-const API_KEY = process.env.CX_OTP_API_KEY;
-
-if (!API_KEY) {
-  throw new Error("Missing CX_OTP_API_KEY environment variable.");
+export class CxOtpApiError extends Error {
+  constructor(
+    public readonly code: string,
+    public readonly status?: number,
+    message?: string
+  ) {
+    super(message ?? code);
+    this.name = "CxOtpApiError";
+  }
 }
 
 export interface Country {
@@ -20,9 +25,28 @@ export interface Country {
   inventory_count: number;
 }
 
+export interface InventoryNumber {
+  phone_number: string;
+  [key: string]: unknown;
+}
+
+export interface CreateTestRequestResponse {
+  request_id: string;
+  phone_number?: string;
+  poll_after_seconds?: number;
+  [key: string]: unknown;
+}
+
+export interface TestRequestStatus {
+  status: "pending" | "processing" | "completed" | "failed" | "cancelled" | "expired" | string;
+  otp?: string;
+  phone_number?: string;
+  [key: string]: unknown;
+}
+
 type ApiEnvelope<T> = {
   success: boolean;
-  data: T;
+  data?: T;
   error?: string;
 };
 
@@ -31,6 +55,12 @@ async function apiRequest<T>(
   options: RequestInit = {},
   retries = 2
 ): Promise<T> {
+  const apiKey = process.env.CX_OTP_API_KEY;
+
+  if (!apiKey) {
+    throw new CxOtpApiError("MISSING_API_KEY", undefined, "CX_OTP_API_KEY is missing.");
+  }
+
   for (let attempt = 0; ; attempt++) {
     let response: Response;
 
@@ -39,15 +69,17 @@ async function apiRequest<T>(
         ...options,
         headers: {
           Accept: "application/json",
-          Authorization: `Bearer ${API_KEY}`,
-          ...(options.body
-            ? { "Content-Type": "application/json" }
-            : {}),
+          Authorization: `Bearer ${apiKey}`,
+          ...(options.body ? { "Content-Type": "application/json" } : {}),
           ...options.headers
         }
       });
     } catch {
-      throw new Error("Could not connect to CX OTP API.");
+      throw new CxOtpApiError(
+        "CONNECTION_ERROR",
+        undefined,
+        "Could not connect to CX OTP API."
+      );
     }
 
     if (response.status === 429 && attempt < retries) {
@@ -61,129 +93,116 @@ async function apiRequest<T>(
     try {
       result = await response.json() as ApiEnvelope<T>;
     } catch {
-      throw new Error(
-        `Invalid JSON response from API: HTTP ${response.status}`
+      throw new CxOtpApiError(
+        "INVALID_RESPONSE",
+        response.status,
+        `Invalid API response: HTTP ${response.status}`
       );
     }
 
     if (!response.ok || result.success !== true) {
-      throw new Error(
-        result.error || `API request failed: HTTP ${response.status}`
+      throw new CxOtpApiError(
+        result.error ?? `HTTP_${response.status}`,
+        response.status,
+        result.error ?? "CX OTP API request failed."
       );
     }
 
-    return result.data;
+    return result.data as T;
   }
 }
 
-// Get enabled countries
-export async function listCountries(): Promise<Country[]> {
-  const data = await apiRequest<unknown>("/countries");
+function asArray(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
 
-  // API may return the array directly or inside a countries property.
-  let items: any[] = [];
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
 
-  if (Array.isArray(data)) {
-    items = data;
-  } else if (
-    data &&
-    typeof data === "object" &&
-    Array.isArray((data as any).countries)
-  ) {
-    items = (data as any).countries;
+    for (const key of ["items", "countries", "inventory", "numbers", "results", "data"]) {
+      if (Array.isArray(obj[key])) return obj[key] as unknown[];
+    }
   }
 
-  return items
-    .map((item: any): Country => {
-      const dialCode = String(
-        item.dial_code ??
-        item.country_code ??
-        ""
+  return [];
+}
+
+export const cxOtpClient = {
+  async listCountries(): Promise<Country[]> {
+    const data = await apiRequest<unknown>("/countries");
+
+    return asArray(data)
+      .filter((item): item is Record<string, unknown> =>
+        !!item && typeof item === "object"
+      )
+      .map(item => {
+        const dialCode = String(item.dial_code ?? item.country_code ?? "");
+
+        return {
+          name: String(item.name ?? "Unknown"),
+          country_code: dialCode,
+          dial_code: dialCode,
+          iso_code: String(item.iso_code ?? ""),
+          inventory_count: Number(item.inventory_count ?? 0)
+        };
+      })
+      .filter(country =>
+        country.country_code.length > 0 &&
+        country.inventory_count > 0
       );
+  },
 
-      return {
-        name: String(item.name ?? "Unknown"),
-        country_code: dialCode,
-        dial_code: dialCode,
-        iso_code: String(item.iso_code ?? ""),
-        inventory_count: Number(item.inventory_count ?? 0)
-      };
-    })
-    .filter(country =>
-      country.country_code.length > 0 &&
-      country.inventory_count > 0
+  async getCountry(countryCode: string): Promise<unknown> {
+    return apiRequest(`/countries/${encodeURIComponent(countryCode)}`);
+  },
+
+  async listInventory(countryCode: string): Promise<InventoryNumber[]> {
+    const params = new URLSearchParams({
+      country_code: countryCode,
+      page: "1",
+      limit: "20"
+    });
+
+    const data = await apiRequest<unknown>(`/inventory?${params}`);
+
+    return asArray(data).filter(
+      (item): item is InventoryNumber =>
+        !!item &&
+        typeof item === "object" &&
+        typeof (item as Record<string, unknown>).phone_number === "string"
     );
-}
+  },
 
-// Get one country
-export async function getCountry(countryCode: string) {
-  return apiRequest<any>(
-    `/countries/${encodeURIComponent(countryCode)}`
-  );
-}
+  async createTestRequest(
+    countryCode: string,
+    phoneNumber?: string
+  ): Promise<CreateTestRequestResponse> {
+    const body: Record<string, string> = {
+      country_code: countryCode
+    };
 
-// Get available test-number inventory
-export async function listInventory(countryCode: string) {
-  const params = new URLSearchParams({
-    country_code: countryCode,
-    page: "1",
-    limit: "20"
-  });
+    if (phoneNumber) body.phone_number = phoneNumber;
 
-  const data = await apiRequest<any>(
-    `/inventory?${params.toString()}`
-  );
+    return apiRequest<CreateTestRequestResponse>("/test-requests", {
+      method: "POST",
+      body: JSON.stringify(body)
+    });
+  },
 
-  if (Array.isArray(data)) {
-    return data;
+  async getTestRequest(requestId: string): Promise<TestRequestStatus> {
+    return apiRequest<TestRequestStatus>(
+      `/test-requests/${encodeURIComponent(requestId)}`
+    );
+  },
+
+  async getAccount(): Promise<unknown> {
+    return apiRequest("/account");
+  },
+
+  async getUsage(): Promise<unknown> {
+    return apiRequest("/usage");
+  },
+
+  async getTransactions(): Promise<unknown> {
+    return apiRequest("/transactions");
   }
-
-  return (
-    data?.items ??
-    data?.inventory ??
-    data?.numbers ??
-    data?.results ??
-    []
-  );
-}
-
-// Create a test request
-export async function createTestRequest(
-  countryCode: string,
-  phoneNumber?: string
-) {
-  const body: Record<string, string> = {
-    country_code: countryCode
-  };
-
-  if (phoneNumber) {
-    body.phone_number = phoneNumber;
-  }
-
-  return apiRequest<any>("/test-requests", {
-    method: "POST",
-    body: JSON.stringify(body)
-  });
-}
-
-// Get test request status
-export async function getTestRequest(requestId: string) {
-  return apiRequest<any>(
-    `/test-requests/${encodeURIComponent(requestId)}`
-  );
-}
-
-// Account information
-export async function getAccount() {
-  return apiRequest<any>("/account");
-}
-
-// API usage
-export async function getUsage() {
-  return apiRequest<any>("/usage");
-}
-
-// Transaction history
-export async function getTransactions() {
-  return apiRequest<any>("/transactions");
-}
+};
