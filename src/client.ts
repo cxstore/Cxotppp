@@ -1,161 +1,189 @@
-export type ApiErrorCode =
-  | "INVALID_API_KEY"
-  | "API_KEY_DISABLED"
-  | "API_KEY_REVOKED"
-  | "RATE_LIMITED"
-  | "NO_INVENTORY"
-  | "REQUEST_NOT_FOUND"
-  | "INVALID_OTP_FORMAT"
-  | "API_ERROR"
-  | "NETWORK_ERROR";
 
-export class CxOtpApiError extends Error {
-  public readonly code: ApiErrorCode | string;
-  public readonly httpStatus?: number;
+import "dotenv/config";
 
-  constructor(code: ApiErrorCode | string, httpStatus?: number, message?: string) {
-    super(message ?? code);
-    this.name = "CxOtpApiError";
-    this.code = code;
-    this.httpStatus = httpStatus;
-  }
+const API_URL = (
+  process.env.CX_OTP_API_URL ??
+  "https://cxotp-hub.base44.app/api/public-routes/v1"
+).replace(/\/+$/, "");
+
+const API_KEY = process.env.CX_OTP_API_KEY;
+
+if (!API_KEY) {
+  throw new Error("Missing CX_OTP_API_KEY environment variable.");
 }
 
 export interface Country {
-  country_code: string;
   name: string;
-  [key: string]: unknown;
+  country_code: string;
+  iso_code: string;
+  dial_code: string;
+  inventory_count: number;
 }
 
-export interface InventoryNumber {
-  phone_number: string;
-  country_code?: string;
-  [key: string]: unknown;
-}
-
-export interface TestRequest {
-  request_id: string;
-  phone_number?: string;
-  poll_after_seconds?: number;
-  status?: string;
-  [key: string]: unknown;
-}
-
-export interface TestRequestStatus {
-  request_id?: string;
-  status: string;
-  otp?: string;
-  [key: string]: unknown;
-}
-
-interface ApiEnvelope<T> {
+type ApiEnvelope<T> = {
   success: boolean;
-  data?: T;
+  data: T;
   error?: string;
-}
+};
 
-const API_KEY = process.env.CX_OTP_API_KEY;
-const API_URL = process.env.CX_OTP_API_URL?.replace(/\/+$/, "");
+async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+  retries = 2
+): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    let response: Response;
 
-if (!API_KEY) throw new Error("Missing CX_OTP_API_KEY environment variable.");
-if (!API_URL) throw new Error("Missing CX_OTP_API_URL environment variable.");
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-export class CxOtpClient {
-  private readonly baseUrl: string;
-  private readonly apiKey: string;
-
-  constructor(baseUrl = API_URL!, apiKey = API_KEY!) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
-    this.apiKey = apiKey;
-  }
-
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    const maxRetries = 4;
-
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      let response: Response;
-
-      try {
-        response = await fetch(`${this.baseUrl}${path}`, {
-          ...init,
-          headers: {
-            Accept: "application/json",
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${this.apiKey}`,
-            ...init.headers
-          }
-        });
-      } catch {
-        throw new CxOtpApiError("NETWORK_ERROR", undefined, "Could not reach CX OTP HUB.");
-      }
-
-      let envelope: ApiEnvelope<T>;
-      try {
-        envelope = (await response.json()) as ApiEnvelope<T>;
-      } catch {
-        throw new CxOtpApiError("API_ERROR", response.status, "API returned invalid JSON.");
-      }
-
-      const errorCode = envelope?.error;
-      if (response.status === 429 || errorCode === "RATE_LIMITED") {
-        if (attempt === maxRetries) {
-          throw new CxOtpApiError("RATE_LIMITED", 429, "Rate limit reached; retry later.");
+    try {
+      response = await fetch(`${API_URL}${path}`, {
+        ...options,
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${API_KEY}`,
+          ...(options.body
+            ? { "Content-Type": "application/json" }
+            : {}),
+          ...options.headers
         }
-        // Always wait at least one second, plus jitter.
-        await sleep(1000 + Math.floor(Math.random() * 800));
-        continue;
-      }
-
-      if (!response.ok || envelope?.success !== true) {
-        throw new CxOtpApiError(
-          errorCode || "API_ERROR",
-          response.status,
-          `CX OTP HUB request failed: ${errorCode || response.status}`
-        );
-      }
-
-      return envelope.data as T;
+      });
+    } catch {
+      throw new Error("Could not connect to CX OTP API.");
     }
 
-    throw new CxOtpApiError("API_ERROR", undefined, "Request retry loop ended unexpectedly.");
-  }
+    if (response.status === 429 && attempt < retries) {
+      const delay = 1000 + Math.floor(Math.random() * 800);
+      await new Promise(resolve => setTimeout(resolve, delay));
+      continue;
+    }
 
-  listCountries(): Promise<Country[]> {
-    return this.request<Country[]>("/countries");
-  }
+    let result: ApiEnvelope<T>;
 
-  listInventory(countryCode: string): Promise<unknown> {
-    const code = encodeURIComponent(countryCode);
-    return this.request<unknown>(`/inventory?country_code=${code}&page=1&limit=50`);
-  }
+    try {
+      result = await response.json() as ApiEnvelope<T>;
+    } catch {
+      throw new Error(
+        `Invalid JSON response from API: HTTP ${response.status}`
+      );
+    }
 
-  createTestRequest(countryCode: string, phoneNumber?: string): Promise<TestRequest> {
-    return this.request<TestRequest>("/test-requests", {
-      method: "POST",
-      body: JSON.stringify({
-        country_code: countryCode,
-        ...(phoneNumber ? { phone_number: phoneNumber } : {})
-      })
-    });
-  }
+    if (!response.ok || result.success !== true) {
+      throw new Error(
+        result.error || `API request failed: HTTP ${response.status}`
+      );
+    }
 
-  getTestRequest(requestId: string): Promise<TestRequestStatus> {
-    return this.request<TestRequestStatus>(`/test-requests/${encodeURIComponent(requestId)}`);
-  }
-
-  getAccount(): Promise<unknown> {
-    return this.request<unknown>("/account");
-  }
-
-  getUsage(): Promise<unknown> {
-    return this.request<unknown>("/usage");
-  }
-
-  getTransactions(): Promise<unknown> {
-    return this.request<unknown>("/transactions");
+    return result.data;
   }
 }
 
-export const cxOtpClient = new CxOtpClient();
+// Get enabled countries
+export async function listCountries(): Promise<Country[]> {
+  const data = await apiRequest<unknown>("/countries");
+
+  // API may return the array directly or inside a countries property.
+  let items: any[] = [];
+
+  if (Array.isArray(data)) {
+    items = data;
+  } else if (
+    data &&
+    typeof data === "object" &&
+    Array.isArray((data as any).countries)
+  ) {
+    items = (data as any).countries;
+  }
+
+  return items
+    .map((item: any): Country => {
+      const dialCode = String(
+        item.dial_code ??
+        item.country_code ??
+        ""
+      );
+
+      return {
+        name: String(item.name ?? "Unknown"),
+        country_code: dialCode,
+        dial_code: dialCode,
+        iso_code: String(item.iso_code ?? ""),
+        inventory_count: Number(item.inventory_count ?? 0)
+      };
+    })
+    .filter(country =>
+      country.country_code.length > 0 &&
+      country.inventory_count > 0
+    );
+}
+
+// Get one country
+export async function getCountry(countryCode: string) {
+  return apiRequest<any>(
+    `/countries/${encodeURIComponent(countryCode)}`
+  );
+}
+
+// Get available test-number inventory
+export async function listInventory(countryCode: string) {
+  const params = new URLSearchParams({
+    country_code: countryCode,
+    page: "1",
+    limit: "20"
+  });
+
+  const data = await apiRequest<any>(
+    `/inventory?${params.toString()}`
+  );
+
+  if (Array.isArray(data)) {
+    return data;
+  }
+
+  return (
+    data?.items ??
+    data?.inventory ??
+    data?.numbers ??
+    data?.results ??
+    []
+  );
+}
+
+// Create a test request
+export async function createTestRequest(
+  countryCode: string,
+  phoneNumber?: string
+) {
+  const body: Record<string, string> = {
+    country_code: countryCode
+  };
+
+  if (phoneNumber) {
+    body.phone_number = phoneNumber;
+  }
+
+  return apiRequest<any>("/test-requests", {
+    method: "POST",
+    body: JSON.stringify(body)
+  });
+}
+
+// Get test request status
+export async function getTestRequest(requestId: string) {
+  return apiRequest<any>(
+    `/test-requests/${encodeURIComponent(requestId)}`
+  );
+}
+
+// Account information
+export async function getAccount() {
+  return apiRequest<any>("/account");
+}
+
+// API usage
+export async function getUsage() {
+  return apiRequest<any>("/usage");
+}
+
+// Transaction history
+export async function getTransactions() {
+  return apiRequest<any>("/transactions");
+}
