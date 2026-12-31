@@ -17,13 +17,16 @@ const webhookPath = "/telegram-webhook";
 const handleUpdate = webhookCallback(bot, "http");
 
 const server = createServer(async (req, res) => {
-  if (req.method === "GET" && req.url === "/health") {
+  // Normalize the requested path so /health, /health/, and /health?check=1 work.
+  const pathname = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`).pathname.replace(/\\/+$/, "") || "/";
+
+  if (req.method === "GET" && (pathname === "/health" || pathname === "/")) {
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true, service: "cx-otp-hub-telegram" }));
     return;
   }
 
-  if (req.method === "POST" && req.url === webhookPath) {
+  if (req.method === "POST" && pathname === webhookPath) {
     if (req.headers["x-telegram-bot-api-secret-token"] !== webhookSecret) {
       res.writeHead(401);
       res.end("Unauthorized");
